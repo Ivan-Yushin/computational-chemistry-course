@@ -14,6 +14,10 @@ NAME_CHARS = 24  # длиннее — обрезаем
 HOVER_PX = 15    # шаг точек вдоль линии при verbose, px: подсказка видна по всей длине линии
 VALUE_FONT = 11  # подписи значений нейронов при input, px
 VALUE_BG = "white"
+FRAME_PX = 1     # чёрная рамка вокруг значения: число в ячейке, столбик ячеек — вектор
+CELL_PAD = 2     # поле между числом и рамкой, px
+TINT = 0.15      # доля цвета в фоне ячейки, остальное белое
+FRAME = ["#3B6EA8", "#DC602E", "#6B8E23", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf", "#d62728"]   # цвета фона ячеек
 MIN_UNDER = 28   # значения под кружками во всех столбцах, если кружок остаётся не меньше, px
 
 
@@ -354,18 +358,22 @@ def _values(model, net, row, sizes):
 EDGE = "#555555"   # цвет рёбер графа
 EDGE_PX = 2.0      # толщина ребра, если у рёбер нет одного числа-признака, px
 EDGE_FONT = 10     # признак ребра у середины линии, px
+TITLE_PX = 1.3 * EDGE_FONT + 2   # высота подписи ребра над его вектором, px
 MAX_EDGE = 120     # самое длинное ребро на рисунке — не длиннее, px
 
 
 def _is_graph(x):
     """input — граф: кортеж или список (X, A) или (X, A, E) из тензоров или массивов NumPy (а не чисел)."""
-    return isinstance(x, (list, tuple)) and len(x) in (2, 3) and all(len(getattr(t, "shape", ())) > 0 for t in x)
+    return (isinstance(x, (list, tuple)) and len(x) in (2, 3) and x[1] is not None
+            and all(len(getattr(t, "shape", ())) > 0 for t in x if t is not None))
 
 
 def _graph_arrays(parts):
     """(X, A[, E]) -> X (n, F), A (n, n), E (n, n, K) или None — массивы NumPy; неверная форма — ValueError."""
-    X, A, *E = [_array(t) if hasattr(t, "detach") else np.asarray(t, dtype=float) for t in parts]
+    X, A, *E = [None if t is None else _array(t) if hasattr(t, "detach") else np.asarray(t, dtype=float) for t in parts]
     arg = "input=(X, A, E)" if E else "input=(X, A)"
+    if X is None:  # X = None: у вершин ничего не пишется
+        X = np.zeros((len(A), 0))
     if A.ndim != 2 or A.shape[0] != A.shape[1] or not len(A):
         raise ValueError("{}: A — матрица смежности n × n (n — число вершин), а у A форма {}".format(arg, A.shape))
     n = len(A)
@@ -443,11 +451,17 @@ def _messages(model, X, A, E, out):
 
 
 def _nums(v):
-    return ", ".join(_num(x) for x in np.ravel(v))
+    v = np.ravel(v)
+    if len(v) > 8:  # длинный вектор: первые четыре числа, «…» и последнее
+        return ", ".join([_num(x) for x in v[:4]] + ["…", _num(v[-1])])
+    return ", ".join(_num(x) for x in v)
 
 
 def _vertex_tip(k, name, X, A, out, calc):
-    tip = "вершина {}<br>признак: {}<br>после слоя: {}".format(name(k), _nums(X[k]), _nums(out[k]))
+    tip = "вершина {}<br>признак: {}".format(name(k), _nums(X[k]))
+    if out is None:  # без модели
+        return tip
+    tip += "<br>после слоя: {}".format(_nums(out[k]))
     if calc is None:
         return tip
     J = np.flatnonzero(A[k])
@@ -605,11 +619,65 @@ def _scale(pts, ext, plot_w, plot_h):
     return max(s, 1.0)
 
 
+def _tint(color):
+    """Цвет #rrggbb -> светлый фон ячейки: тот же цвет с прозрачностью TINT на белом, но непрозрачный, чтобы линии
+    под ячейкой не просвечивали."""
+    return "#" + "".join("{:02x}".format(round(255 + (c - 255) * TINT)) for c in bytes.fromhex(color.lstrip("#")))
+
+
+def _cells(lines):
+    """Столбик ячеек для подписи из строк lines: (ширина и высота всего столбика, ширина и высота текста ячейки), px.
+    Соседние ячейки делят одну рамку."""
+    text_w, text_h = 0.62 * VALUE_FONT * max(map(len, lines)) + 2, 1.3 * VALUE_FONT
+    full = 2 * (CELL_PAD + FRAME_PX)
+    return text_w + full, len(lines) * (text_h + full) - (len(lines) - 1) * FRAME_PX, text_w, text_h
+
+
+def _column(y):
+    """Вектор -> строки столбика: до пяти чисел целиком, иначе два первых, «⋮» и два последних."""
+    return "<br>".join(map(_num, y)) if len(y) <= 5 else "<br>".join(list(map(_num, y[:2])) + ["⋮"] + list(map(_num, y[-2:])))
+
+
+def _edge_spots(xy, i, j, w, h):
+    """Места для вектора ребра i-j размером w × h px, отсчёт от середины ребра: сначала по перпендикуляру к ребру
+    (сначала — в сторону от центра графа), потом и в других направлениях, всё дальше от середины."""
+    d = xy[j] - xy[i]
+    normal = np.array([-d[1], d[0]]) / max(np.hypot(*d), 1e-9)
+    if np.dot(normal, (xy[i] + xy[j]) / 2 - xy.mean(0)) < 0:
+        normal = -normal
+    theta = np.arctan2(normal[1], normal[0])
+    turns = [0, np.pi] + [a for k in (1, 2, 3) for a in (k * np.pi / 6, -k * np.pi / 6, np.pi + k * np.pi / 6, np.pi - k * np.pi / 6)]
+    return [_box(theta + a, g, w, h) for g in np.arange(3, 160, 4.0) for a in turns]
+
+
+def _edge_places(xy, s, r, edges, ewh, boxes):
+    """Векторы рёбер при s px на единицу: каждому — первое из мест _edge_spots, где он ничего не задевает,
+    а нет такого — где задевает меньше всего. boxes — уже занятые прямоугольники (px)."""
+    P = xy * s
+    pts = np.array([P[i] + (P[j] - P[i]) * t for i, j in edges
+                    for t in np.linspace(0, 1, int(np.hypot(*(P[j] - P[i])) // 3) + 2)]).reshape(-1, 2)
+    boxes, place = list(boxes), []
+    for k, (i, j) in enumerate(edges):
+        mid = (P[i] + P[j]) / 2
+        spots = _edge_spots(xy, i, j, *ewh[k])
+        shifted = [(x0 + mid[0], x1 + mid[0], y0 + mid[1], y1 + mid[1]) for _, (x0, x1, y0, y1) in spots]
+        cost = []
+        for b in shifted:
+            cost.append(_hits(b, pts, P, r, boxes))
+            if not cost[-1]:
+                break
+        best = int(np.argmin(cost))
+        place.append(spots[best])
+        boxes.append(shifted[best])
+    return place
+
+
 def _graph_figure(model, parts, features, width, height, verbose):
-    """Рисунок для input=(X, A) или (X, A, E): сам граф, у вершин — значения до и после слоя."""
+    """Рисунок для input=(X, A) или (X, A, E): сам граф, у вершин — значения до и после слоя (столбик не длиннее
+    пяти чисел, иначе два первых, «⋮» и два последних)."""
     X, A, E = _graph_arrays(parts)
     n = len(A)
-    out = _graph_values(model, parts, n)
+    out = X if model is None else _graph_values(model, parts, n)   # без модели у вершин — сами признаки
     names = None if features is None else [str(s) for s in np.ravel(np.asarray(features, dtype=object))]
     if names is not None and len(names) != n:
         raise ValueError("features: подписей {}, а вершин в графе {}".format(len(names), n))
@@ -619,40 +687,51 @@ def _graph_figure(model, parts, features, width, height, verbose):
     def name(k):
         return str(k) if names is None else "{} ({})".format(k, labels[k])
 
-    calc = _messages(model, X, A, E, out) if verbose else None
+    calc = _messages(model, X, A, E, out) if verbose and model is not None else None
     xy = _layout(A)
     edges = [(i, j) for i in range(n) for j in range(i + 1, n) if A[i, j] or A[j, i]]
     nbrs = [[] for _ in range(n)]
     for i, j in edges:
         nbrs[i].append(j)
         nbrs[j].append(i)
-    if X.shape[1] == out.shape[1] == 1:
+    if model is not None and X.shape[1] == out.shape[1] == 1:
         texts = ["{} → {}".format(_num(x), _num(y)) for x, y in zip(X[:, 0], out[:, 0])]
     else:
-        texts = ["<br>".join(map(_num, y)) if len(y) <= 3 else "" for y in out]
+        texts = [_column(y) for y in out]  # длинный вектор — два первых числа, «⋮» и два последних
     one = E is not None and E.shape[2] == 1  # у ребра одно число: толщина линии и подпись у середины
     ev = [E[i, j, 0] for i, j in edges] if one else []
     big = max(map(abs, ev), default=0.0)
     widths = [0.5 + 5 * abs(e) / big if big > 0 else 1.0 for e in ev] if one else [EDGE_PX] * len(edges)
     etexts = [_num(e) for e in ev]
+    many = model is None and E is not None and E.shape[2] > 1  # без модели и у ребра несколько признаков: вектор у середины и подпись «i-j»
+    ecols = [_column(E[i, j]) for i, j in edges] if many else []
+    etitles = ["{}-{}".format(labels[i], labels[j]) for i, j in edges] if many else []
+    ewh = [(max(_cells(t.split("<br>"))[0], 0.62 * EDGE_FONT * len(title) + 4), _cells(t.split("<br>"))[1] + TITLE_PX)
+           for t, title in zip(ecols, etitles)]
 
     plot_w, plot_h = width - 20, height - 20
-    wh = [(0.62 * VALUE_FONT * max(map(len, t.split("<br>"))) + 2, (t.count("<br>") + 1) * 1.3 * VALUE_FONT + 2)
-          for t in texts]
+    wh = [_cells(t.split("<br>"))[:2] for t in texts]
     mids = np.array([(xy[i] + xy[j]) / 2 for i, j in edges]).reshape(-1, 2)
     half = [((0.6 * EDGE_FONT * len(t) + 4) / 2,) * 2 + ((1.3 * EDGE_FONT + 4) / 2,) * 2 for t in etexts]
-    pts = np.vstack([xy, mids[:len(etexts)]])
+    pts = np.vstack([xy, mids[:len(etexts)], mids[:len(ecols)]])
     closest = (np.sqrt(((xy[:, None] - xy[None]) ** 2).sum(-1)) + np.diag(np.full(n, np.inf))).min()
     size, s = CIRCLE, None
     for _ in range(4):  # подписи <-> масштаб; кружки мельче, если граф большой (тогда и подписи ближе к центрам)
         r, used = size / 2, s
         if s is None:
             place = [_spots(xy, k, nbrs[k], r, *wh[k])[0] if texts[k] else (None, (0, 0, 0, 0)) for k in range(n)]
+            eplace = [_edge_spots(xy, i, j, *ewh[k])[0] for k, (i, j) in enumerate(edges)] if many else []
         else:
             eboxes = [(x * s - a, x * s + b, y * s - c, y * s + d) for (x, y), (a, b, c, d) in zip(mids, half)]
             place = _label_places(xy, s, r, edges, nbrs, wh, texts, eboxes)
+            if many:  # векторы рёбер — после подписей вершин, в обход них
+                P = xy * s
+                vboxes = [(x0 + P[k, 0], x1 + P[k, 0], y0 + P[k, 1], y1 + P[k, 1])
+                          for k, (_, (x0, x1, y0, y1)) in enumerate(place) if texts[k]]
+                eplace = _edge_places(xy, s, r, edges, ewh, eboxes + vboxes)
         ext = np.array([[max(r, -x0), max(r, x1), max(r, -y0), max(r, y1)] for _, (x0, x1, y0, y1) in place]
-                       + half).reshape(-1, 4)
+                       + half + [[max(0, -x0), max(0, x1), max(0, -y0), max(0, y1)] for _, (x0, x1, y0, y1) in eplace]
+                       ).reshape(-1, 4)
         s = _scale(pts, ext, plot_w - 8, plot_h - 8)
         size = min(size, max(8.0, 0.8 * closest * s))
         if used is not None and abs(s - used) <= 0.01 * s:
@@ -676,17 +755,38 @@ def _graph_figure(model, parts, features, width, height, verbose):
     font = 12 if size >= 30 else max(8.0, 0.4 * size)
     hover = dict(hoverinfo="skip")
     if verbose:
-        hover = dict(hovertemplate=[_vertex_tip(k, name, X, A, out, calc) + "<extra></extra>" for k in range(n)])
+        hover = dict(hovertemplate=[_vertex_tip(k, name, X, A, None if model is None else out, calc) + "<extra></extra>"
+                                   for k in range(n)])
     fig.add_trace(go.Scatter(x=xy[:, 0], y=xy[:, 1], mode="markers+text" if size >= 16 else "markers", text=labels,
                              textfont=dict(size=round(min(font, 0.85 * size / max(map(_label_em, labels))), 1)),
                              marker=dict(size=size, color="white", line=dict(color="black", width=1.5)), **hover))
     for (mx, my), t in zip(mids, etexts):
         fig.add_annotation(x=mx, y=my, text=t, showarrow=False, bgcolor=VALUE_BG, borderpad=1,
                            font=dict(size=EDGE_FONT, color="#444444"))
-    for (x, y), t, (kw, _) in zip(xy, texts, place):
-        if t:
-            fig.add_annotation(x=x, y=y, text="<b>{}</b>".format(t), showarrow=False, bgcolor=VALUE_BG, borderpad=1,
-                               font=dict(size=VALUE_FONT, color="#222222"), align=kw["xanchor"], **kw)
+    for k, ((mx, my), t, title, (_, (x0, x1, y0, y1))) in enumerate(zip(mids, ecols, etitles, eplace)):
+        cx = (x0 + x1) / 2  # центр прямоугольника по горизонтали, px от середины ребра
+        fig.add_annotation(x=mx, y=my, text=title, name="edge", showarrow=False, xshift=cx, yshift=y1, xanchor="center",
+                           yanchor="top", font=dict(size=EDGE_FONT, color="#444444"))
+        lines = t.split("<br>")
+        _, _, text_w, text_h = _cells(lines)
+        cell = text_h + 2 * (CELL_PAD + FRAME_PX)
+        for q, line in enumerate(lines):  # вектор ребра — столбик ячеек под подписью, фон своего цвета у каждого ребра
+            fig.add_annotation(x=mx, y=my, text="<b>{}</b>".format(line), name="edge", showarrow=False, width=text_w,
+                               height=text_h, xshift=cx, xanchor="center", yshift=y1 - TITLE_PX - q * (cell - FRAME_PX),
+                               yanchor="top", bgcolor=_tint(FRAME[k % len(FRAME)]), bordercolor="black", borderwidth=FRAME_PX,
+                               borderpad=CELL_PAD, font=dict(size=VALUE_FONT, color="#222222"), align="center",
+                               valign="middle")
+    for k, ((x, y), t, (kw, _)) in enumerate(zip(xy, texts, place)):
+        if t:  # вектор вершины — столбик ячеек с общей рамкой, фон ячеек своего цвета у каждой вершины
+            lines = t.split("<br>")
+            _, h, text_w, text_h = _cells(lines)
+            cell = text_h + 2 * (CELL_PAD + FRAME_PX)
+            top = kw["yshift"] + {"top": 0, "middle": h / 2, "bottom": h}[kw["yanchor"]]   # верх столбика, px от центра кружка
+            for i, line in enumerate(lines):
+                fig.add_annotation(x=x, y=y, text="<b>{}</b>".format(line), showarrow=False, width=text_w, height=text_h,
+                                   xshift=kw["xshift"], xanchor=kw["xanchor"], yshift=top - i * (cell - FRAME_PX), yanchor="top",
+                                   bgcolor=_tint(FRAME[k % len(FRAME)]), bordercolor="black", borderwidth=FRAME_PX, borderpad=CELL_PAD,
+                                   font=dict(size=VALUE_FONT, color="#222222"), align="center", valign="middle")
     fig.update_layout(width=width, height=height, showlegend=False, template="plotly_white", plot_bgcolor="white",
                       paper_bgcolor="white", margin=dict(l=10, r=10, t=10, b=10))
     if verbose:
@@ -699,6 +799,8 @@ def _graph_figure(model, parts, features, width, height, verbose):
 
 def figure(model, features=None, output=None, max_neurons=12, width=800, height=480, verbose=False, input=None):
     """Рисунок plotly (то же, что show(), но без вывода)."""
+    if model is None and input is not None and not _is_graph(input):
+        raise TypeError("model=None — только для графа: show(None, input=(X, A)) рисует граф с признаками вершин")
     if _is_graph(input):
         return _graph_figure(model, input, features, width, height, verbose)
     if max_neurons < 2:
@@ -743,7 +845,7 @@ def figure(model, features=None, output=None, max_neurons=12, width=800, height=
     shrink, shift, after = False, 0.0, 0.0
     if vals is not None:  # значения нейронов: под кружком, если в столбце есть место, иначе справа от кружка
         texts = [[_num(vals[c][k]) for k in col["shown"]] for c, col in enumerate(cols)]
-        box = VALUE_FONT * 1.3 + 2
+        box = VALUE_FONT * 1.3 + 2 * (CELL_PAD + FRAME_PX)
         py, shift = max(plot_h - CIRCLE - 12 - box - 2, 0.3 * plot_h) / SPAN, (box + 2) / 2  # место внизу
         shrink = step * py - box - 4 >= MIN_UNDER  # место есть во всех столбцах, кружки чуть меньше
         size = min(CIRCLE, 0.8 * step * py)
@@ -818,9 +920,11 @@ def figure(model, features=None, output=None, max_neurons=12, width=800, height=
         for c, col in enumerate(cols):
             place = (dict(yshift=-(r + 2), xanchor="center", yanchor="top") if col["under"]
                      else dict(xshift=r + 1, xanchor="left", yanchor="middle"))
+            tint = _tint(FRAME[0] if c == 0 else FRAME[1] if c == n_cols - 1 else FRAME[6])   # фон ячеек: входы синие, выходы оранжевые
             for s, y in zip(texts[c], col["y"]):
-                fig.add_annotation(x=c, y=y, text="<b>{}</b>".format(s), showarrow=False, bgcolor=VALUE_BG,
-                                   borderpad=1, font=dict(size=vfont, color="#222222"), **place)
+                fig.add_annotation(x=c, y=y, text="<b>{}</b>".format(s), showarrow=False, bgcolor=tint,
+                                   bordercolor="black", borderwidth=FRAME_PX, borderpad=CELL_PAD,
+                                   font=dict(size=vfont, color="#222222"), **place)
     fig.update_layout(width=width, height=height, showlegend=False, template="plotly_white", plot_bgcolor="white",
                       paper_bgcolor="white", margin=dict(l=10, r=10, t=10, b=10))
     if verbose:
@@ -863,7 +967,11 @@ def show(model, features=None, output=None, max_neurons=12, width=800, height=48
     A — матрица смежности (n × n), E — признаки рёбер (n × n × K или n × n). Модель PyTorch вызывается так же:
     model(X, A, E) или model(X, A), и должна вернуть по строке на вершину (n × units или n чисел). Рисуется сам
     граф: кружки — вершины (внутри — номер вершины, строка X), линии — рёбра (A_ij ≠ 0). У вершины пишется
-    «признак → после слоя», если это по одному числу, иначе — числа после слоя (до трёх) друг под другом.
+    «признак → после слоя», если это по одному числу, иначе — числа после слоя друг под другом, до пяти
+    (если их больше — два первых, «⋮» и два последних). show(None, input=(X, A)) — граф без модели: у вершин
+    пишутся их признаки; X = None — у вершин ничего. Если модели нет, а у рёбер несколько признаков (E: n × n × K,
+    K > 1), у середины каждого ребра — столбик его признаков и подпись «i-j» (имена вершин из features); с моделью
+    рисуются только значения вершин после слоя.
     Если у ребра одно число-признак, оно пишется у середины линии, а толщина линии — |e| относительно самого
     большого |e|. features — подписи вершин вместо номеров (например, символы элементов); output и max_neurons
     не используются. verbose — подсказки: у вершины — её признак и значение после слоя, у ребра — его признак;
